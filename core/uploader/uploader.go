@@ -66,13 +66,11 @@ func (u *Uploader) Upload(ctx context.Context, limit int) error {
 
 			sendErr := u.upload(wgctx, elems)
 			canceled := errors.Is(sendErr, context.Canceled)
-			// Each member of a grouped upload shares the send result.
-			var progressErr error
-			if grouped || canceled {
-				progressErr = sendErr
-			}
+			// Always report the real result (each member of a grouped upload
+			// shares it), so a failed upload is never treated as done (e.g.
+			// by --rm). Other errors don't stop the rest of the batch.
 			for _, e := range elems {
-				u.opts.Progress.OnDone(e, progressErr)
+				u.opts.Progress.OnDone(e, sendErr)
 			}
 
 			if canceled {
@@ -82,11 +80,15 @@ func (u *Uploader) Upload(ctx context.Context, limit int) error {
 		})
 	}
 
-	workerErr := wg.Wait()
+	// wait for running uploads even when iteration stopped early, so their
+	// files are closed before the caller cleans up
+	werr := wg.Wait()
+
 	if err := u.opts.Iter.Err(); err != nil {
 		return errors.Wrap(err, "iter")
 	}
-	return workerErr
+
+	return werr
 }
 
 func (u *Uploader) upload(ctx context.Context, elems []Elem) error {
