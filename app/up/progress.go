@@ -3,6 +3,7 @@ package up
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"sync"
 
 	"github.com/fatih/color"
@@ -60,16 +61,9 @@ func (p *progress) OnDone(elem uploader.Elem, err error) {
 		t.UpdateMessage(p.elemString(e))
 	}
 
-	if err = multierr.Append(err, e.close()); err != nil {
+	if err = p.finish(e, err); err != nil {
 		p.fail(t, e, err)
 		return
-	}
-
-	if e.remove {
-		if err := os.Remove(e.file.File.Name()); err != nil {
-			p.fail(t, e, errors.Wrap(err, "remove file"))
-			return
-		}
 	}
 
 	if e.grouped {
@@ -78,11 +72,51 @@ func (p *progress) OnDone(elem uploader.Elem, err error) {
 	}
 }
 
+// finish does what is left to do for e after its upload ended with err:
+// close its files and, if it went well, keep the volume and remove the source.
+func (p *progress) finish(e *iterElem, err error) error {
+	if err = multierr.Append(err, e.close()); err != nil {
+		if e.group != nil {
+			e.group.done(err)
+		}
+		return err
+	}
+
+	path := e.file.path
+	if e.group != nil {
+		// A RAR volume only exists while it is uploaded. --keep-volumes
+		// saves a copy next to the source; if that fails the source must
+		// survive --rm, so the part counts as failed.
+		var kerr error
+		if e.vol != nil && e.group.keep {
+			_, kerr = e.vol.WriteFile(filepath.Dir(e.group.source))
+		}
+
+		// split file: act only after its last part succeeded
+		last := e.group.done(kerr)
+		if kerr != nil {
+			return errors.Wrap(kerr, "keep volume")
+		}
+		if !last {
+			return nil
+		}
+		path = e.group.source
+	}
+
+	if e.remove {
+		if err := os.Remove(path); err != nil {
+			return errors.Wrap(err, "remove file")
+		}
+	}
+
+	return nil
+}
+
 func (p *progress) fail(t *pw.Tracker, elem *iterElem, err error) {
 	p.pw.Log(color.RedString("%s error: %s", p.elemString(elem), err.Error()))
 	t.MarkAsErrored()
 }
 
 func (p *progress) elemString(e *iterElem) string {
-	return fmt.Sprintf("%s -> %s(%d)", e.file.File.Name(), e.to.VisibleName(), e.to.ID())
+	return fmt.Sprintf("%s -> %s(%d)", e.file.path, e.to.VisibleName(), e.to.ID())
 }

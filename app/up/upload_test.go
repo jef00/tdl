@@ -225,7 +225,7 @@ func runUpload(t *testing.T, files []*File, opts Options, rpc *uploadRPC, writer
 	up := uploader.New(uploader.Options{
 		Client:   client,
 		Threads:  1,
-		Iter:     newIter(files, to, caption, "", 0, opts.Photo, opts.Remove, opts.Group, 0, manager),
+		Iter:     newIter(files, to, caption, "", 0, opts.Photo, opts.Remove, opts.Group, 0, manager, nil),
 		Progress: newProgress(writer),
 	})
 	return up.Upload(ctx, 1)
