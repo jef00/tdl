@@ -17,12 +17,20 @@ import (
 	"github.com/iyear/tdl/core/uploader"
 	"github.com/iyear/tdl/core/util/mediautil"
 	"github.com/iyear/tdl/core/util/tutil"
+	"github.com/iyear/tdl/pkg/rar5"
 	"github.com/iyear/tdl/pkg/texpr"
 )
 
 type File struct {
 	File  string
 	Thumb string
+
+	// set for RAR volumes made by --split; File is then a virtual path
+	// next to the source, the volume itself only exists as vol
+	Part  int
+	Parts int
+	vol   *rar5.Volume
+	group *splitGroup // all volumes of one source file
 }
 
 type dest struct {
@@ -42,13 +50,17 @@ type iter struct {
 	delay   time.Duration
 	manager *peers.Manager
 
+	split *splitter // nil unless --split
+	vols  []*File   // volumes of the current split file not yet handed out
+
+	started bool
 	cur     int
 	err     error
 	file    uploader.Elem
 	pending *iterElem // first file of the next group
 }
 
-func newIter(files []*File, to, caption *vm.Program, chat string, topic int, photo, remove, group bool, delay time.Duration, manager *peers.Manager) *iter {
+func newIter(files []*File, to, caption *vm.Program, chat string, topic int, photo, remove, group bool, delay time.Duration, manager *peers.Manager, split *splitter) *iter {
 	return &iter{
 		files:   files,
 		to:      to,
@@ -60,6 +72,7 @@ func newIter(files []*File, to, caption *vm.Program, chat string, topic int, pho
 		group:   group,
 		delay:   delay,
 		manager: manager,
+		split:   split,
 
 		cur:     0,
 		err:     nil,
@@ -78,21 +91,25 @@ func (i *iter) Next(ctx context.Context) bool {
 		return false
 	}
 
-	if i.err != nil || (i.cur >= len(i.files) && i.pending == nil) {
+	if i.err != nil || (!i.more() && i.pending == nil) {
 		return false
 	}
 
 	// if delay is set, sleep for a while for each iteration
-	if i.delay > 0 && i.cur > 0 { // skip first delay
+	if i.delay > 0 && i.started { // skip first delay
 		time.Sleep(i.delay)
 	}
+	i.started = true
 
 	if i.group {
 		return i.nextGroup(ctx)
 	}
 
-	cur := i.files[i.cur]
-	i.cur++
+	cur, err := i.advance(ctx)
+	if err != nil {
+		i.err = err
+		return false
+	}
 
 	file, err := i.next(ctx, cur)
 	if err != nil {
@@ -104,6 +121,39 @@ func (i *iter) Next(ctx context.Context) bool {
 	return true
 }
 
+// more reports whether files or volumes are left to hand out.
+func (i *iter) more() bool {
+	return len(i.vols) > 0 || i.cur < len(i.files)
+}
+
+// advance returns the next file to upload. With --split, an oversize file is
+// turned into RAR volumes only when it is reached, and its volumes are handed
+// out one by one before the next file is looked at.
+func (i *iter) advance(ctx context.Context) (*File, error) {
+	if len(i.vols) > 0 {
+		f := i.vols[0]
+		i.vols = i.vols[1:]
+		return f, nil
+	}
+
+	f := i.files[i.cur]
+	i.cur++
+	if i.split == nil {
+		return f, nil
+	}
+
+	vols, err := i.split.pack(ctx, f)
+	if err != nil {
+		return nil, errors.Wrap(err, "split file")
+	}
+	if len(vols) == 0 {
+		return f, nil
+	}
+
+	i.vols = vols[1:]
+	return vols[0], nil
+}
+
 // nextGroup groups consecutive compatible files for the same destination.
 func (i *iter) nextGroup(ctx context.Context) bool {
 	elems := make([]*iterElem, 0, uploader.MaxGroupSize)
@@ -113,15 +163,23 @@ func (i *iter) nextGroup(ctx context.Context) bool {
 		i.pending = nil
 	}
 
-	for len(elems) < uploader.MaxGroupSize && i.cur < len(i.files) {
-		cur := i.files[i.cur]
-		i.cur++
+	closeAll := func() {
+		for _, e := range elems {
+			_ = e.close()
+		}
+	}
+
+	for len(elems) < uploader.MaxGroupSize && i.more() {
+		cur, err := i.advance(ctx)
+		if err != nil {
+			closeAll()
+			i.err = err
+			return false
+		}
 
 		elem, err := i.next(ctx, cur)
 		if err != nil {
-			for _, e := range elems {
-				_ = e.close()
-			}
+			closeAll()
 			i.err = err
 			return false
 		}
@@ -149,7 +207,7 @@ func canGroup(first, next *iterElem) bool {
 }
 
 func (i *iter) next(ctx context.Context, cur *File) (_ *iterElem, rerr error) {
-	file, err := i.resolveFile(cur.File)
+	file, err := i.resolveFile(cur)
 	if err != nil {
 		return nil, errors.Wrap(err, "resolve file")
 	}
@@ -192,10 +250,29 @@ func (i *iter) next(ctx context.Context, cur *File) (_ *iterElem, rerr error) {
 		asPhoto: i.photo,
 		remove:  i.remove,
 		grouped: i.group,
+		vol:     cur.vol,
+		group:   cur.group,
 	}, nil
 }
 
-func (i *iter) resolveFile(path string) (*uploaderFile, error) {
+func (i *iter) resolveFile(cur *File) (*uploaderFile, error) {
+	if cur.vol != nil { // generated RAR volume, reads straight from the source
+		if err := cur.vol.Open(); err != nil {
+			return nil, errors.Wrap(err, "open volume")
+		}
+
+		return &uploaderFile{
+			ReadSeeker: cur.vol,
+			Closer:     cur.vol,
+			path:       cur.File,
+			size:       cur.vol.Size(),
+		}, nil
+	}
+
+	return i.openFile(cur.File)
+}
+
+func (i *iter) openFile(path string) (*uploaderFile, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, errors.Wrap(err, "open file")
@@ -208,8 +285,10 @@ func (i *iter) resolveFile(path string) (*uploaderFile, error) {
 	}
 
 	return &uploaderFile{
-		File: f,
-		size: stat.Size(),
+		ReadSeeker: f,
+		Closer:     f,
+		path:       path,
+		size:       stat.Size(),
 	}, nil
 }
 
@@ -304,7 +383,7 @@ func (i *iter) resolveThumb(path string) (*uploaderFile, error) {
 		return nil, errors.Wrapf(err, "invalid thumbnail file: %v", path)
 	}
 
-	return i.resolveFile(path)
+	return i.openFile(path)
 }
 
 func (i *iter) Value() uploader.Elem {
