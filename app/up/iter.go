@@ -105,7 +105,7 @@ func (i *iter) Next(ctx context.Context) bool {
 		return i.nextGroup(ctx)
 	}
 
-	cur, err := i.advance(ctx)
+	cur, err := i.advance()
 	if err != nil {
 		i.err = err
 		return false
@@ -129,7 +129,7 @@ func (i *iter) more() bool {
 // advance returns the next file to upload. With --split, an oversize file is
 // turned into RAR volumes only when it is reached, and its volumes are handed
 // out one by one before the next file is looked at.
-func (i *iter) advance(ctx context.Context) (*File, error) {
+func (i *iter) advance() (*File, error) {
 	if len(i.vols) > 0 {
 		f := i.vols[0]
 		i.vols = i.vols[1:]
@@ -142,7 +142,7 @@ func (i *iter) advance(ctx context.Context) (*File, error) {
 		return f, nil
 	}
 
-	vols, err := i.split.pack(ctx, f)
+	vols, err := i.split.pack(f)
 	if err != nil {
 		return nil, errors.Wrap(err, "split file")
 	}
@@ -170,7 +170,7 @@ func (i *iter) nextGroup(ctx context.Context) bool {
 	}
 
 	for len(elems) < uploader.MaxGroupSize && i.more() {
-		cur, err := i.advance(ctx)
+		cur, err := i.advance()
 		if err != nil {
 			closeAll()
 			i.err = err
@@ -217,7 +217,7 @@ func (i *iter) next(ctx context.Context, cur *File) (_ *iterElem, rerr error) {
 		}
 	}()
 
-	media, err := uploader.InspectMedia(file, i.photo)
+	media, err := inspectMedia(cur, file, i.photo)
 	if err != nil {
 		return nil, errors.Wrapf(err, "inspect %s", cur.File)
 	}
@@ -255,8 +255,21 @@ func (i *iter) next(ctx context.Context, cur *File) (_ *iterElem, rerr error) {
 	}, nil
 }
 
+// inspectMedia determines how cur is sent. A generated RAR volume is a
+// document known by its signature: the rest of its header does not exist
+// before its data is read.
+func inspectMedia(cur *File, file *uploaderFile, photo bool) (uploader.MediaInfo, error) {
+	if cur.vol != nil {
+		return uploader.DocumentMedia(mimetype.Detect(rar5.Signature()).String()), nil
+	}
+
+	return uploader.InspectMedia(file, photo)
+}
+
 func (i *iter) resolveFile(cur *File) (*uploaderFile, error) {
 	if cur.vol != nil { // generated RAR volume, reads straight from the source
+		// opened here, before any of the volumes handed out earlier is done:
+		// the last volume counts on its predecessors being open or read
 		if err := cur.vol.Open(); err != nil {
 			return nil, errors.Wrap(err, "open volume")
 		}

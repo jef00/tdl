@@ -39,6 +39,12 @@ func (m MediaInfo) CanGroupWith(other MediaInfo) bool {
 		(m.kind == mediaVideo && other.kind == mediaPhoto)
 }
 
+// DocumentMedia describes a file sent as a document of the given MIME type,
+// for a file whose content can't be inspected before it is uploaded.
+func DocumentMedia(mime string) MediaInfo {
+	return MediaInfo{mime: mime, kind: mediaDocument}
+}
+
 // InspectMedia determines the send type and rewinds the file for upload.
 func InspectMedia(file io.ReadSeeker, asPhoto bool) (MediaInfo, error) {
 	if _, err := file.Seek(0, io.SeekStart); err != nil {
