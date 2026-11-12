@@ -1,6 +1,7 @@
 package up
 
 import (
+	"context"
 	"io"
 	"path/filepath"
 
@@ -31,6 +32,9 @@ type iterElem struct {
 }
 
 func (e *iterElem) File() uploader.File {
+	if e.vol != nil {
+		return volumeFile{uploaderFile: e.file, vol: e.vol}
+	}
 	return e.file
 }
 
@@ -122,4 +126,16 @@ func (g *groupElem) Thread() int {
 
 func (g *groupElem) AsPhoto() bool {
 	return g.elems[0].AsPhoto()
+}
+
+// volumeFile is a generated RAR volume. Its header holds a checksum of the
+// data behind it, so it implements uploader.HeadLast: uploaded back to
+// front, the source is read only once.
+type volumeFile struct {
+	*uploaderFile
+	vol *rar5.Volume
+}
+
+func (v volumeFile) WaitHead(ctx context.Context) error {
+	return v.vol.WaitHead(ctx)
 }
