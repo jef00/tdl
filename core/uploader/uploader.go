@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/go-faster/errors"
+	"github.com/gotd/td/constant"
 	"github.com/gotd/td/telegram/message"
 	"github.com/gotd/td/telegram/message/entity"
 	"github.com/gotd/td/telegram/message/styling"
@@ -142,27 +143,32 @@ func (u *Uploader) uploadGroup(ctx context.Context, elems []Elem) error {
 func (u *Uploader) buildMedia(ctx context.Context, elem Elem, inAlbum bool) (mediaOption, error) {
 	file := elem.File()
 	var info MediaInfo
-	if prepared, ok := elem.(interface{ MediaInfo() MediaInfo }); ok {
+	prepared, known := elem.(interface{ MediaInfo() MediaInfo })
+	if known {
 		info = prepared.MediaInfo()
-	} else {
-		var err error
+	}
+
+	// The start of a HeadLast file can only be read once it was uploaded.
+	_, headLast := file.(HeadLast)
+	inspect := func() (err error) {
 		info, err = InspectMedia(file, elem.AsPhoto())
-		if err != nil {
+		return err
+	}
+	if !known && !headLast {
+		if err := inspect(); err != nil {
 			return nil, err
 		}
 	}
 
-	up := uploader.NewUploader(u.opts.Client).
-		WithPartSize(MaxPartSize).
-		WithThreads(u.opts.Threads).
-		WithProgress(&wrapProcess{
-			elem:    elem,
-			process: u.opts.Progress,
-		})
-
-	f, err := up.Upload(ctx, uploader.NewUpload(file.Name(), file, file.Size()))
+	f, err := u.uploadFile(ctx, elem)
 	if err != nil {
 		return nil, errors.Wrap(err, "upload file")
+	}
+
+	if !known && headLast {
+		if err := inspect(); err != nil {
+			return nil, err
+		}
 	}
 
 	// here convert underlying entities to formatters for message caption
@@ -205,6 +211,33 @@ func (u *Uploader) buildMedia(ctx context.Context, elem Elem, inAlbum bool) (med
 		// Keep Telegram from detecting another media type in a document album.
 		return doc.ForceFile(inAlbum), nil
 	}
+}
+
+// uploadFile uploads the content of the file of elem.
+func (u *Uploader) uploadFile(ctx context.Context, elem Elem) (tg.InputFileClass, error) {
+	file := elem.File()
+
+	if f, ok := file.(HeadLast); ok {
+		if file.Size() > constant.UploadMaxSmallSize {
+			return u.uploadHeadLast(ctx, elem, f)
+		}
+
+		// A small file is uploaded front to back like any other, at the
+		// price of reading it twice.
+		if err := f.WaitHead(ctx); err != nil {
+			return nil, errors.Wrap(err, "wait for first part")
+		}
+	}
+
+	up := uploader.NewUploader(u.opts.Client).
+		WithPartSize(MaxPartSize).
+		WithThreads(u.opts.Threads).
+		WithProgress(&wrapProcess{
+			elem:    elem,
+			process: u.opts.Progress,
+		})
+
+	return up.Upload(ctx, uploader.NewUpload(file.Name(), file, file.Size()))
 }
 
 func (u *Uploader) sender(elem Elem) *message.Builder {
