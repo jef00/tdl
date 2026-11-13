@@ -42,14 +42,24 @@ func (p *progress) OnUpload(elem uploader.Elem, state uploader.ProgressState) {
 
 	t := tracker.(*pw.Tracker)
 	t.UpdateTotal(state.Total)
+	// A tracker is done on its own once it reaches its total. Stop one byte
+	// short of that and let OnDone finish it, see there.
+	t.SetValue(max(min(state.Uploaded, state.Total-1), 0))
 	if e.grouped && state.Uploaded >= state.Total {
-		// Setting the full value would finish the tracker before Telegram confirms the send.
+		// an album is only sent once all of its files were uploaded
 		t.UpdateMessage(p.elemString(e) + " (waiting for Telegram)")
-		return
 	}
-	t.SetValue(state.Uploaded)
 }
 
+// OnDone finishes the tracker of elem, as done or as failed.
+//
+// The tracker is finished here and not when the last byte is uploaded, for
+// two reasons. A file is only done once it was sent, and a failure after the
+// upload must not read "done!". And the next file starts right after OnDone,
+// so the progress writer hardly ever renders without an active tracker: when
+// it does and a tracker is added before its next render, it erases the line
+// it printed last, which is the "done!" line of this file. With -l 1 that
+// used to happen all the time.
 func (p *progress) OnDone(elem uploader.Elem, err error) {
 	e := elem.(*iterElem)
 	tracker, ok := p.trackers.LoadAndDelete(e)
@@ -66,8 +76,8 @@ func (p *progress) OnDone(elem uploader.Elem, err error) {
 		return
 	}
 
-	if e.grouped {
-		t.SetValue(e.file.Size())
+	t.SetValue(e.file.Size())
+	if !t.IsDone() { // nothing was uploaded, like for an empty file
 		t.MarkAsDone()
 	}
 }
