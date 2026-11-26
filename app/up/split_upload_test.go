@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -318,4 +319,89 @@ func TestUploadSplitFileFailure(t *testing.T) {
 			}
 		})
 	}
+}
+
+// With --group, the volumes of a split file go out in one album of RAR
+// documents together with the files around them, and --rm only removes the
+// source once the album was sent.
+func TestSplitGroupedUpload(t *testing.T) {
+	for _, sendErr := range []error{nil, errors.New("MEDIA_INVALID")} {
+		t.Run(fmt.Sprint(sendErr), func(t *testing.T) {
+			dir := t.TempDir()
+			big := filepath.Join(dir, "movie.mkv")
+			writeFile(t, big, 40000)
+			notes := filepath.Join(dir, "notes.txt")
+			writeFile(t, notes, 100)
+
+			rpc := &uploadRPC{sendErr: sendErr}
+			split := newSplitter(16384, false)
+			split.log = func(string) {}
+			err := runSplitUpload(t, []*File{{File: big}, {File: notes}},
+				Options{Group: true, Remove: true}, split, rpc)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if len(rpc.singles) != 0 || len(rpc.albums) != 1 {
+				t.Fatalf("sent %d messages and %d albums, want one album", len(rpc.singles), len(rpc.albums))
+			}
+			want := []string{"movie.part1.rar", "movie.part2.rar", "movie.part3.rar", "notes.txt"}
+			if len(rpc.uploaded) != len(want) {
+				t.Fatalf("album holds %d files, want %d", len(rpc.uploaded), len(want))
+			}
+			for n, media := range rpc.uploaded {
+				doc := media.(*tg.InputMediaUploadedDocument)
+				if name := docName(doc); name != want[n] {
+					t.Errorf("album file %d = %s, want %s", n, name, want[n])
+				}
+				if n < 3 && !strings.Contains(doc.MimeType, "rar") {
+					t.Errorf("%s sent as %s", want[n], doc.MimeType)
+				}
+				if !doc.ForceFile {
+					t.Errorf("%s not forced to a document", want[n])
+				}
+			}
+
+			for _, path := range []string{big, notes} {
+				_, err := os.Stat(path)
+				if gone := os.IsNotExist(err); gone != (sendErr == nil) {
+					t.Errorf("%s removed = %v, album sent = %v", path, gone, sendErr == nil)
+				}
+			}
+		})
+	}
+}
+
+func docName(doc *tg.InputMediaUploadedDocument) string {
+	for _, attr := range doc.Attributes {
+		if f, ok := attr.(*tg.DocumentAttributeFilename); ok {
+			return f.FileName
+		}
+	}
+	return ""
+}
+
+// runSplitUpload is runUpload with --split.
+func runSplitUpload(t *testing.T, files []*File, opts Options, split *splitter, rpc *uploadRPC) error {
+	t.Helper()
+
+	ctx := t.Context()
+	client := tg.NewClient(rpc)
+	manager := (peers.Options{}).Build(client)
+	to, err := resolveDest(ctx, manager, opts.To)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caption, err := resolveCaption("FileName")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	up := uploader.New(uploader.Options{
+		Client:   client,
+		Threads:  1,
+		Iter:     newIter(files, to, caption, "", 0, opts.Photo, opts.Remove, opts.Group, 0, manager, split),
+		Progress: newProgress(pw.NewWriter()),
+	})
+	return up.Upload(ctx, 1)
 }
